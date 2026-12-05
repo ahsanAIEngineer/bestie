@@ -1,0 +1,778 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Living ASCII Portrait – any photo</title>
+<style>
+  /* ---- original styles.css ---- */
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: #000;
+    user-select: none; -webkit-user-select: none; touch-action: none;
+  }
+  #wallpaper { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; background: #000; }
+
+  /* ---- small upload panel (press H to hide it for screen recording) ---- */
+  #ui {
+    position: fixed; top: 14px; left: 14px; z-index: 10;
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    font: 13px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; color: #cfd6e0;
+    background: rgba(20, 22, 26, 0.72); border: 1px solid rgba(255,255,255,0.12);
+    padding: 8px 10px; border-radius: 10px; backdrop-filter: blur(6px);
+  }
+  #ui.hidden { display: none; }
+  #ui .btn {
+    cursor: pointer; border: 0; border-radius: 7px; padding: 7px 12px;
+    font: inherit; font-weight: 600; background: #e9eef6; color: #111;
+  }
+  #ui .btn.ghost { background: transparent; color: #cfd6e0; border: 1px solid rgba(255,255,255,0.22); }
+  #ui .btn:disabled { opacity: 0.4; cursor: default; }
+  #status { opacity: 0.85; max-width: 46ch; }
+  #drop {
+    position: fixed; inset: 0; z-index: 9; display: none; place-items: center;
+    background: rgba(0,0,0,0.6); color: #fff; font: 600 22px system-ui, sans-serif;
+    border: 3px dashed rgba(255,255,255,0.5);
+  }
+  #drop.on { display: grid; }
+</style>
+</head>
+<body>
+<canvas id="wallpaper"></canvas>
+
+<div id="ui">
+  <label class="btn">Choose photo<input type="file" id="file" accept="image/*" hidden></label>
+  <button class="btn ghost" id="orig" title="Show the bundled original portrait">Original</button>
+  <button class="btn ghost" id="replay" title="Play the intro animation again">Replay</button>
+  <button class="btn ghost" id="save" title="Download portrait-data.js for this photo (replace the file to make it the default)" disabled>Save data</button>
+  <span id="status">Press H to hide these controls</span>
+</div>
+<div id="drop">Drop the photo here</div>
+
+<!-- Bundled default portrait (same file as the original project) -->
+<script src="portrait-data.js"></script>
+<!-- Original renderer, wrapped so it can restart with new data -->
+<script src="wallpaper.js"></script>
+
+<script>
+/* =============================================================================
+   PHOTO -> PORTRAIT_DATA GENERATOR (runs 100% in the browser, nothing uploaded)
+
+   Re-creates the missing "batch builder". Output format (one entry per visible
+   character, background cells are simply left out):
+
+     cell = [col, row, glyphIdx, lum, region, hairWeight, hairStrand, zone, u, v]
+       col,row     grid position (220 x 92 grid over a 678 x 403 canvas)
+       glyphIdx    index into ramp " .,:;-~=+*!?#%@08&$"  (from brightness)
+       lum         brightness 57..249 (drives the 16 silver colour buckets)
+       region      1 hair, 2 face, 3 left eye, 4 right eye, 5 bindi, 6 hand, 7 body
+       hairWeight  0..100  how much hair sways (low at the scalp, high at the ends)
+       hairStrand  col % 13 (wave phase per strand)
+       zone        0 crown (above forehead), 1 left of face, 2 right of face
+       u,v         eyes only: position inside the eye ellipse, -100..100
+                   (u = dx/rx, v = dy/ry stretched to the almond shape)
+                   hair: u = 1 marks outer hair edge (unused by the original data)
+
+   Pipeline:
+     1. Subject mask  : PNG transparency, else MediaPipe selfie-multiclass
+                        segmenter, else a border-colour flood-fill heuristic.
+     2. Face & eyes   : MediaPipe FaceLandmarker (468 points). If it fails the
+                        face is estimated from the mask and eyes are skipped.
+     3. Layout        : scale/position the photo so the face sits where the
+                        original face sits, so the original camera, zoom and
+                        framing in wallpaper.js work unchanged.
+     4. Cells         : average brightness/mask/class per grid cell -> ramp.
+   ============================================================================= */
+(() => {
+  'use strict';
+
+  // ---- Constants copied from the original data so wallpaper.js behaves the same ----
+  const BASE_COLS = 220, BASE_ROWS = 92, SRC_W = 678, SRC_H = 403;
+  const RAMP = ' .,:;-~=+*!?#%@08&$';
+  const ORIG_FACE = [0.433, 0.443];   // where the original face centre sits (normalised)
+  const TARGET_FACE_W = 122;          // face width in canvas px (same as the original face)
+  const LUM_MIN = 57, LUM_RANGE = 192; // original lum range 57..249
+  // Group photos (2..4 people)
+  const MAX_GROUP = 4;                 // people framed at most
+  const GROUP_CELL_BUDGET = 20000;     // ~max characters on screen (keeps 60 fps)
+  const GROUP_SS = 2;                  // group photos are sampled at 2x for cleaner cells
+
+  // ---- MediaPipe (loaded from CDN on first use; needs internet the first time) ----
+  const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
+  const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
+  const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+  // selfie_multiclass classes: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 accessories
+  const CLS_HAIR = 1, CLS_FACE = 3;
+
+  const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+
+  let mpPromise = null;
+  function loadMediaPipe() {
+    if (!mpPromise) {
+      mpPromise = withTimeout((async () => {
+        const vision = await import(MP_BASE + '/vision_bundle.mjs');
+        const fileset = await vision.FilesetResolver.forVisionTasks(MP_BASE + '/wasm');
+        const [seg, face] = await Promise.all([
+          vision.ImageSegmenter.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: SEG_MODEL, delegate: 'CPU' },
+            runningMode: 'IMAGE', outputCategoryMask: false, outputConfidenceMasks: true,
+          }).catch((e) => { console.warn('Segmenter failed', e); return null; }),
+          vision.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
+            runningMode: 'IMAGE', numFaces: 8, // up to 8 are found, the best 4 are framed
+          }).catch((e) => { console.warn('FaceLandmarker failed', e); return null; }),
+        ]);
+        return { seg, face };
+      })(), 60000).catch((e) => {
+        console.warn('MediaPipe unavailable, using basic mode:', e);
+        mpPromise = null; // allow a retry next time (e.g. when back online)
+        return { seg: null, face: null };
+      });
+    }
+    return mpPromise;
+  }
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+  // ---------------------------------------------------------------------------
+  // Fallback subject mask: estimate background colour from the image border and
+  // flood-fill everything similar that touches the border.
+  // ---------------------------------------------------------------------------
+  function heuristicMask(px, w, h) {
+    const border = [];
+    for (let x = 0; x < w; x += 2) { border.push((0 * w + x), ((h - 1) * w + x)); }
+    for (let y = 0; y < h; y += 2) { border.push((y * w), (y * w + w - 1)); }
+    const med = [0, 1, 2].map((c) => {
+      const vals = border.map((p) => px[p * 4 + c]).sort((a, b) => a - b);
+      return vals[vals.length >> 1];
+    });
+    const dist = new Float32Array(w * h);
+    for (let p = 0; p < w * h; p++) {
+      const dr = px[p * 4] - med[0], dg = px[p * 4 + 1] - med[1], db = px[p * 4 + 2] - med[2];
+      dist[p] = Math.sqrt(dr * dr + dg * dg + db * db);
+    }
+    const bd = border.map((p) => dist[p]).sort((a, b) => a - b);
+    const thr = clamp(bd[Math.floor(bd.length * 0.5)] * 1.5 + 20, 22, 70); // the person may touch the border, so use the median
+    const bg = new Uint8Array(w * h);
+    const stack = [];
+    for (const p of border) if (dist[p] < thr && !bg[p]) { bg[p] = 1; stack.push(p); }
+    while (stack.length) {
+      const p = stack.pop(); const x = p % w, y = (p / w) | 0;
+      const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+      for (const q of nb) if (q >= 0 && !bg[q] && dist[q] < thr) { bg[q] = 1; stack.push(q); }
+    }
+    const mask = new Float32Array(w * h);
+    let fg = 0;
+    for (let p = 0; p < w * h; p++) { mask[p] = bg[p] ? 0 : 1; fg += mask[p]; }
+    const frac = fg / (w * h);
+    if (frac < 0.03 || frac > 0.97) {
+      // Could not separate: soft oval vignette so at least no hard rectangle shows
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const dx = (x / w - 0.5) / 0.42, dy = (y / h - 0.55) / 0.5;
+        mask[y * w + x] = dx * dx + dy * dy < 1 ? 1 : 0;
+      }
+    }
+    return mask;
+  }
+
+  // Bounding box of mask > 0.5
+  function maskBox(mask, w, h) {
+    let x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (mask[y * w + x] > 0.5) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    if (x1 < 0) return { x0: 0, y0: 0, x1: w - 1, y1: h - 1 };
+    return { x0, y0, x1, y1 };
+  }
+
+  // Keep only the main person: drop mask blobs much smaller than the biggest one
+  // (stray objects the segmenter picked up in the background)
+  function keepMainBlobs(mask, w, h, keepPts) {
+    const lab = new Int32Array(w * h).fill(-1);
+    const sizes = [];
+    const stack = [];
+    for (let p0 = 0; p0 < w * h; p0++) {
+      if (mask[p0] <= 0.5 || lab[p0] >= 0) continue;
+      const id = sizes.length; let n = 0;
+      lab[p0] = id; stack.push(p0);
+      while (stack.length) {
+        const p = stack.pop(); n++;
+        const x = p % w, y = (p / w) | 0;
+        if (x > 0 && lab[p - 1] < 0 && mask[p - 1] > 0.5) { lab[p - 1] = id; stack.push(p - 1); }
+        if (x < w - 1 && lab[p + 1] < 0 && mask[p + 1] > 0.5) { lab[p + 1] = id; stack.push(p + 1); }
+        if (y > 0 && lab[p - w] < 0 && mask[p - w] > 0.5) { lab[p - w] = id; stack.push(p - w); }
+        if (y < h - 1 && lab[p + w] < 0 && mask[p + w] > 0.5) { lab[p + w] = id; stack.push(p + w); }
+      }
+      sizes.push(n);
+    }
+    if (!sizes.length) return;
+    const big = Math.max(...sizes);
+    // (group mode: blobs that hold a selected person's nose are always kept)
+    const forced = new Set();
+    for (const [px_, py_] of keepPts || []) {
+      const l = lab[Math.round(clamp(py_, 0, h - 1)) * w + Math.round(clamp(px_, 0, w - 1))];
+      if (l >= 0) forced.add(l);
+    }
+    const keepLab = (l) => l >= 0 && (sizes[l] >= big * 0.2 || forced.has(l));
+    // keep = big blobs, grown by 3 px so their soft edges survive; everything else -> 0
+    const R = 3;
+    const keepRow = new Uint8Array(w * h), keep = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let k = 0;
+      for (let d = -R; d <= R && !k; d++) {
+        const xx = x + d; if (xx < 0 || xx >= w) continue;
+        if (keepLab(lab[y * w + xx])) k = 1;
+      }
+      keepRow[y * w + x] = k;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let k = 0;
+      for (let d = -R; d <= R && !k; d++) { const yy = y + d; if (yy >= 0 && yy < h && keepRow[yy * w + x]) k = 1; }
+      keep[y * w + x] = k;
+    }
+    for (let p = 0; p < w * h; p++) if (!keep[p]) mask[p] = 0;
+  }
+
+  // Run FaceLandmarker; if the full photo fails, retry on a square crop of the
+  // top of the person (helps tall photos and small faces). Returns landmarks in px.
+  function detectFace(faceTask, flat, w, h, box) {
+    const toPx = (lm, sx, sy, ox, oy) => lm.map((p) => ({ x: ox + p.x * sx, y: oy + p.y * sy }));
+    let res = faceTask.detect(flat);
+    if (res.faceLandmarks && res.faceLandmarks[0]) return toPx(res.faceLandmarks[0], w, h, 0, 0);
+    const bw = box.x1 - box.x0 + 1, bh = box.y1 - box.y0 + 1;
+    for (const frac of [1.0, 0.7]) {
+      const side = Math.max(16, Math.min(bw, bh) * frac);
+      const cx0 = (box.x0 + box.x1) / 2 - side / 2, cy0 = Math.max(0, box.y0 - side * 0.05);
+      const c = document.createElement('canvas'); c.width = c.height = 512;
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 512, 512);
+      g.drawImage(flat, cx0, cy0, side, side, 0, 0, 512, 512);
+      res = faceTask.detect(c);
+      if (res.faceLandmarks && res.faceLandmarks[0]) return toPx(res.faceLandmarks[0], side, side, cx0, cy0);
+    }
+    return null;
+  }
+
+  // Landmarks (px) -> face description used by the layout.
+  // Face centre = nose tip (landmark 1), crown hair = above the forehead,
+  // left/right hair split at the chin (landmark 152).
+  function faceFromLandmarks(lm) {
+    let fx0 = 1e9, fy0 = 1e9, fx1 = -1e9, fy1 = -1e9;
+    for (let i = 0; i < 468; i++) {
+      const x = lm[i].x, y = lm[i].y;
+      fx0 = Math.min(fx0, x); fx1 = Math.max(fx1, x); fy0 = Math.min(fy0, y); fy1 = Math.max(fy1, y);
+    }
+    const fh = fy1 - fy0;
+    const face = { cx: lm[1].x, cy: lm[1].y, w: fx1 - fx0, h: fh, top: fy0 - 0.12 * fh, splitX: lm[152].x, x0: fx0, x1: fx1, y0: fy0, y1: fy1 };
+    const e1 = eyeFrom(lm, 33, 133, 159, 145);   // subject's right eye
+    const e2 = eyeFrom(lm, 362, 263, 386, 374);  // subject's left eye
+    const eyes = e1.cx < e2.cx ? { left: e1, right: e2 } : { left: e2, right: e1 }; // left = image-left
+    return { face, eyes };
+  }
+
+  // GROUP: find every face. The face detector inside FaceLandmarker only sees faces that
+  // are not too small in the image, so we also run it on overlapping square windows
+  // (3 window sizes), convert to photo pixels and merge duplicates.
+  function detectAllFaces(faceTask, flat, img, w, h) {
+    const cands = [];
+    const run = (src, sx, sy, sw, sh, outPx) => {
+      let res;
+      try { res = faceTask.detect(src); } catch (e) { return; }
+      for (const lm of res.faceLandmarks || []) {
+        const pts = lm.map((p) => ({ x: sx + p.x * sw, y: sy + p.y * sh }));
+        const fe = faceFromLandmarks(pts);
+        cands.push({ ...fe, side: outPx });
+      }
+    };
+    run(flat, 0, 0, w, h, Math.max(w, h));
+    const m = Math.min(w, h);
+    const win = document.createElement('canvas'); win.width = win.height = 384;
+    const wg = win.getContext('2d');
+    for (const frac of [1.0, 0.55, 0.33]) {
+      const side = Math.round(m * frac);
+      if (side < 120) continue;
+      const step = Math.max(24, Math.round(side * 0.5));
+      for (let y = 0; y + side <= h + 1; y += (h - side > 0 ? step : h)) {
+        for (let x = 0; x + side <= w + 1; x += (w - side > 0 ? step : w)) {
+          const sx = Math.min(x, w - side), sy = Math.min(y, h - side);
+          wg.drawImage(flat, sx, sy, side, side, 0, 0, 384, 384);
+          run(win, sx, sy, side, side, side);
+          if (y >= h - side) break; // last row reached
+        }
+        if (y >= h - side) break;
+      }
+    }
+    // Merge duplicates: same face seen in several windows -> keep the view where the face
+    // fills ~35 % of the window (best landmarks)
+    const quality = (c) => -Math.abs(Math.log((c.face.w / c.side) / 0.35));
+    cands.sort((a, b) => quality(b) - quality(a));
+    const kept = [];
+    for (const c of cands) {
+      const dup = kept.some((k) => Math.hypot(k.face.cx - c.face.cx, k.face.cy - c.face.cy) < 0.5 * Math.max(k.face.w, c.face.w));
+      if (!dup) kept.push(c);
+    }
+    return kept;
+  }
+
+  // Keep real faces (drop tiny false hits), then the MAX_GROUP largest / most central.
+  // Returns { chosen, others } (others = detected but not framed).
+  function pickGroupFaces(all, w, h, mask) {
+    if (all.length < 2) return { chosen: all, others: [] };
+    // a real person's face lies on the subject mask (printed photos on a sign, posters, ... do not)
+    const onPerson = (f) => {
+      let hit = 0, n = 0;
+      for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
+        const x = Math.round(clamp(f.cx + i * f.w * 0.12, 0, w - 1)), y = Math.round(clamp(f.cy + j * f.h * 0.12, 0, h - 1));
+        n++; if (mask[y * w + x] > 0.5) hit++;
+      }
+      return hit / n >= 0.6;
+    };
+    all = all.filter((f) => onPerson(f.face));
+    if (all.length < 2) return { chosen: all, others: [] };
+    const maxW = Math.max(...all.map((f) => f.face.w));
+    const ok = all.filter((f) => f.face.w >= maxW * 0.3 && f.face.w >= 18);
+    const score = (f) => f.face.w * (1 - 0.5 * Math.min(1, Math.abs(f.face.cx - w / 2) / (w / 2)));
+    ok.sort((a, b) => score(b) - score(a));
+    const chosen = ok.slice(0, MAX_GROUP).sort((a, b) => a.face.cx - b.face.cx);
+    const others = all.filter((f) => !chosen.includes(f));
+    return { chosen, others };
+  }
+
+  // Top of head/hair above a face: walk up while the subject mask is still present.
+  function headTopOf(mask, w, h, f) {
+    const xa = Math.max(0, Math.round(f.cx - 0.55 * f.w)), xb = Math.min(w - 1, Math.round(f.cx + 0.55 * f.w));
+    let y = Math.max(0, Math.round(f.y0)), gap = 0, top = f.y0;
+    const limit = Math.max(0, f.y0 - 1.3 * f.h);
+    while (y > limit) {
+      let any = false;
+      for (let x = xa; x <= xb && !any; x++) if (mask[y * w + x] > 0.5) any = true;
+      if (any) { top = y; gap = 0; } else if (++gap > 3) break;
+      y--;
+    }
+    return Math.min(top, f.y0 - 0.1 * f.h);
+  }
+
+  // Eye ellipse from FaceLandmarker points (pixel coords)
+  function eyeFrom(lm, a, b, up, lo) {
+    const P = (i) => [lm[i].x, lm[i].y];
+    const [ax, ay] = P(a), [bx, by] = P(b), [ux, uy] = P(up), [lx, ly] = P(lo);
+    const width = Math.hypot(bx - ax, by - ay);
+    const open = Math.hypot(lx - ux, ly - uy);
+    const rx = width * 0.65;
+    const ry = Math.max(open * 0.95, rx * 0.5);
+    return { cx: (ax + bx) / 2, cy: ((ay + by) / 2 + (uy + ly) / 2) / 2, rx, ry };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main entry: HTMLImageElement / ImageBitmap -> PORTRAIT_DATA
+  // ---------------------------------------------------------------------------
+  async function photoToPortraitData(img, onStatus = () => {}, opts = {}) {
+    // 1) Working copy of the photo (max 900 px side keeps it fast)
+    const W0 = img.naturalWidth || img.width, H0 = img.naturalHeight || img.height;
+    const k = Math.min(1, 900 / Math.max(W0, H0));
+    const w = Math.max(8, Math.round(W0 * k)), h = Math.max(8, Math.round(H0 * k));
+    const work = document.createElement('canvas'); work.width = w; work.height = h;
+    const wctx = work.getContext('2d', { willReadFrequently: true });
+    wctx.drawImage(img, 0, 0, w, h);
+    const px = wctx.getImageData(0, 0, w, h).data;
+
+    // Photo on white (for the AI models, in case the PNG is transparent)
+    const flat = document.createElement('canvas'); flat.width = w; flat.height = h;
+    const fctx = flat.getContext('2d');
+    fctx.fillStyle = '#fff'; fctx.fillRect(0, 0, w, h); fctx.drawImage(work, 0, 0);
+
+    // Transparent PNG? Then its alpha already is the perfect subject mask.
+    let transparent = 0;
+    for (let p = 3; p < px.length; p += 4) if (px[p] < 128) transparent++;
+    const useAlpha = transparent / (w * h) > 0.02;
+
+    onStatus('Loading AI models (first time ~20 MB)…');
+    const mp = await loadMediaPipe();
+    onStatus('Finding the person and face…');
+
+    // 2) Subject mask + per-pixel class
+    let mask = new Float32Array(w * h);
+    let classes = null;
+    let mode = 'ai';
+    if (mp.seg) {
+      try {
+        const res = mp.seg.segment(flat);
+        const conf = res.confidenceMasks.map((m) => m.getAsFloat32Array().slice());
+        if (res.close) res.close();
+        classes = new Uint8Array(w * h);
+        for (let p = 0; p < w * h; p++) {
+          let best = 1, bv = -1;
+          for (let c = 1; c < conf.length; c++) if (conf[c][p] > bv) { bv = conf[c][p]; best = c; }
+          classes[p] = best;
+          mask[p] = 1 - conf[0][p];
+        }
+      } catch (e) { console.warn('Segmentation failed', e); classes = null; }
+    }
+    if (useAlpha) {
+      for (let p = 0; p < w * h; p++) mask[p] = px[p * 4 + 3] / 255;
+    } else if (!classes) {
+      mask = heuristicMask(px, w, h); mode = 'basic';
+    }
+    // 3a) Faces: find every face first (needed to decide single vs group)
+    let allFaces = [];
+    if (mp.face && !opts.keepLayout) {
+      try { allFaces = detectAllFaces(mp.face, flat, img, w, h); } catch (e) { console.warn('Face detection failed', e); }
+    }
+    const { chosen, others } = pickGroupFaces(allFaces, w, h, mask);
+    const grp = chosen.length >= 2;        // GROUP MODE: 2..4 people
+    keepMainBlobs(mask, w, h, grp ? chosen.map((f) => [f.face.cx, f.face.cy]) : null);
+    const box = maskBox(mask, w, h);
+
+    // 3b) Face + eyes of the main person
+    let face = null, eyes = null;
+    if (grp) {
+      // most prominent = largest face; its eyes drive gaze, every face blinks
+      const main = chosen.reduce((a, b) => (b.face.w > a.face.w ? b : a));
+      face = main.face; eyes = main.eyes;
+    } else if (mp.face) {
+      try {
+        const lm = detectFace(mp.face, flat, w, h, box);
+        if (lm) { ({ face, eyes } = faceFromLandmarks(lm)); }
+      } catch (e) { console.warn('Face detection failed', e); }
+    }
+    if (!face) {
+      // Estimate head from the top of the subject mask
+      const bh = box.y1 - box.y0 + 1;
+      const yProbe = Math.round(box.y0 + Math.min(bh * 0.15, (box.x1 - box.x0) * 0.35));
+      let a = -1, b = -1;
+      for (let x = 0; x < w; x++) if (mask[yProbe * w + x] > 0.5) { if (a < 0) a = x; b = x; }
+      const fw = a >= 0 ? Math.max((b - a) * 0.8, w * 0.08) : (box.x1 - box.x0) * 0.4;
+      const cx = a >= 0 ? (a + b) / 2 : (box.x0 + box.x1) / 2;
+      face = { cx, cy: box.y0 + fw * 0.85, w: fw, h: fw * 1.3, top: box.y0 + fw * 0.2, splitX: cx };
+    }
+
+    // 4) Layout
+    let s, ox, oy, groupFrame = null;
+    const bh = box.y1 - box.y0 + 1;
+    if (grp) {
+      // GROUP: frame = every chosen head (with hair), plus shoulders, with margin.
+      // The photo is scaled/centred so that frame fills the 678 x 403 canvas.
+      let fx0 = 1e9, fy0 = 1e9, fx1 = -1e9, fy1 = -1e9;
+      for (const g of chosen) {
+        const f = g.face, top = headTopOf(mask, w, h, f);
+        fx0 = Math.min(fx0, f.cx - 1.3 * f.w);  fx1 = Math.max(fx1, f.cx + 1.3 * f.w);   // hair + shoulders
+        fy0 = Math.min(fy0, top - 0.1 * f.h);   fy1 = Math.max(fy1, f.y1 + 1.15 * f.h);  // head top .. chest
+      }
+      fx0 = Math.max(fx0, box.x0, 0); fx1 = Math.min(fx1, box.x1 + 1, w);
+      fy0 = Math.max(fy0, 0);         fy1 = Math.min(fy1, box.y1 + 1, h);
+      groupFrame = { x0: fx0, y0: fy0, x1: fx1, y1: fy1 };
+      const M = 0.03; // canvas margin
+      s = Math.min(SRC_W * (1 - 2 * M) / (fx1 - fx0), SRC_H * (1 - 2 * M) / (fy1 - fy0));
+      ox = SRC_W / 2 - ((fx0 + fx1) / 2) * s;
+      oy = SRC_H / 2 - ((fy0 + fy1) / 2) * s;
+    } else {
+      // SINGLE PERSON (unchanged): put the face where the original face is, at the original size
+      const fcxS = ORIG_FACE[0] * SRC_W, fcyS = ORIG_FACE[1] * SRC_H;
+      //    - face at the original face size, nose tip at the original nose position
+      //    - head never cut at the top (same margin as the original)
+      //    - if the body is cut by the photo bottom, it reaches the canvas bottom
+      //      (like the original), otherwise the whole person fits
+      const TOP_MARGIN = 44; // the original head top sits ~44 px from the top (screens crop ~20 px)
+      const cutAtBottom = box.y1 >= h - 3;
+      const sFill = (SRC_H - TOP_MARGIN) / bh;
+      s = TARGET_FACE_W / face.w;
+      s = cutAtBottom ? Math.max(s, sFill) : Math.min(s, sFill);
+      ox = fcxS - face.cx * s;
+      oy = fcyS - face.cy * s;
+      if (oy + box.y0 * s < TOP_MARGIN) oy = TOP_MARGIN - box.y0 * s;
+      if (cutAtBottom && oy + (box.y1 + 1) * s < SRC_H) oy = SRC_H - (box.y1 + 1) * s;
+      // Test option: keep the photo exactly as is (only for 678x403 images, e.g. source.png)
+      if (opts.keepLayout) { s = SRC_W / w; ox = 0; oy = 0; }
+    }
+
+    // Grid size: normal 220 x 92. Groups get a finer grid so each face keeps enough
+    // characters, limited by a cell budget (performance).
+    let COLS = BASE_COLS, ROWS = BASE_ROWS;
+    const SS = grp ? GROUP_SS : 1;            // sampling super-resolution
+    const SW = SRC_W * SS, SH = SRC_H * SS;
+    if (grp) {
+      let cnt = 0;
+      const gx0 = Math.floor(groupFrame.x0), gx1 = Math.ceil(groupFrame.x1), gy0 = Math.floor(groupFrame.y0), gy1 = Math.ceil(groupFrame.y1);
+      for (let y = gy0; y < gy1; y++) for (let x = gx0; x < gx1; x++) if (mask[y * w + x] > 0.5) cnt++;
+      const cov = clamp(cnt * s * s / (SRC_W * SRC_H), 0.12, 1); // share of the canvas that holds people
+      COLS = clamp(Math.round(Math.sqrt(GROUP_CELL_BUDGET * (BASE_COLS / BASE_ROWS) / cov)), BASE_COLS, 340);
+      ROWS = Math.round(COLS * BASE_ROWS / BASE_COLS);
+    }
+
+    // Resample photo, mask and classes onto the canvas (678 x 403, x2 for groups)
+    const toSrc = (srcCanvas, smooth) => {
+      const c = document.createElement('canvas'); c.width = SW; c.height = SH;
+      const cx = c.getContext('2d', { willReadFrequently: true });
+      cx.imageSmoothingEnabled = smooth;
+      cx.drawImage(srcCanvas, ox * SS, oy * SS, w * s * SS, h * s * SS);
+      return cx.getImageData(0, 0, SW, SH).data;
+    };
+    const maskCanvas = document.createElement('canvas'); maskCanvas.width = w; maskCanvas.height = h;
+    const mImg = new ImageData(w, h);
+    for (let p = 0; p < w * h; p++) {
+      const m = mImg.data; m[p * 4] = m[p * 4 + 1] = m[p * 4 + 2] = Math.round(clamp(mask[p], 0, 1) * 255);
+      m[p * 4 + 3] = 255;
+      if (classes) m[p * 4 + 1] = classes[p] * 40; // class id stored in green channel
+    }
+    maskCanvas.getContext('2d').putImageData(mImg, 0, 0);
+    const photoS = toSrc(flat, true);
+    const maskS = toSrc(maskCanvas, true);
+    const classS = classes ? toSrc(maskCanvas, false) : null;
+
+    // Faces & eyes in canvas coordinates
+    const toCanvas = (f) => ({ cx: ox + f.cx * s, cy: oy + f.cy * s, w: f.w * s, h: f.h * s, top: oy + f.top * s, splitX: ox + f.splitX * s });
+    const F = toCanvas(face);
+    const E = [];
+    const eyeList = grp ? chosen.map((g) => g.eyes) : (eyes ? [eyes] : []);
+    for (const ey of eyeList) for (const side of ['left', 'right']) {
+      const e = ey[side];
+      E.push({ side, cx: ox + e.cx * s, cy: oy + e.cy * s, rx: e.rx * s, ry: e.ry * s });
+    }
+    // Group: every detected face owns the cells nearest to it (per-person hair sway / zones)
+    const owners = grp ? chosen.map((g) => ({ ...toCanvas(g.face), chosen: true }))
+      .concat(others.map((g) => ({ ...toCanvas(g.face), chosen: false }))) : null;
+    const ownerOf = (x, y) => {
+      let best = owners[0], bd = 1e18;
+      for (const o of owners) {
+        const d = ((x - o.cx) / o.w) ** 2 + ((y - o.cy) / (o.w * 1.7)) ** 2;
+        if (d < bd) { bd = d; best = o; }
+      }
+      return best;
+    };
+    const FR = grp ? { x0: ox + groupFrame.x0 * s, y0: oy + groupFrame.y0 * s, x1: ox + groupFrame.x1 * s, y1: oy + groupFrame.y1 * s } : null;
+
+    const cls0 = (votes) => { let c0 = -1, b0 = 0; for (let c = 1; c < 6; c++) if (votes[c] > b0) { b0 = votes[c]; c0 = c; } return c0; };
+    // 5) Per-cell sampling
+    const cw = SRC_W / COLS, ch = SRC_H / ROWS;
+    const tmp = [];
+    for (let row = 0; row < ROWS; row++) {
+      for (let col = 0; col < COLS; col++) {
+        const cxp = (col + 0.5) * cw, cyp = (row + 0.5) * ch;
+        if (grp && (cxp < FR.x0 || cxp > FR.x1 || cyp < FR.y0 || cyp > FR.y1)) continue; // outside the group frame
+        const x0 = Math.floor(col * cw * SS), x1 = Math.max(x0 + 1, Math.floor((col + 1) * cw * SS));
+        const y0 = Math.floor(row * ch * SS), y1 = Math.max(y0 + 1, Math.floor((row + 1) * ch * SS));
+        let sa = 0, sl = 0, n = 0;
+        const votes = [0, 0, 0, 0, 0, 0];
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+          const q = (y * SW + x) * 4;
+          const a = maskS[q] / 255 * (maskS[q + 3] / 255); // outside the photo = 0
+          sa += a; n++;
+          sl += a * (0.299 * photoS[q] + 0.587 * photoS[q + 1] + 0.114 * photoS[q + 2]);
+          if (classS && classS[q + 3] > 0) votes[clamp(Math.round(classS[q + 1] / 40), 0, 5)] += a;
+        }
+        const cov = sa / n;
+        // Eye cells are always kept (they sit inside the face anyway)
+        let eye = null;
+        for (const e of E) {
+          const du = (cxp - e.cx) / e.rx, dv = (cyp - e.cy) / e.ry;
+          if (du * du + dv * dv <= 1) { eye = { e, du, dv }; break; }
+        }
+        if (cov < 0.45 && !eye) continue; // background -> omitted (no rectangle!)
+        let nf = F;
+        if (grp) {
+          nf = ownerOf(cxp, cyp);
+          if (!nf.chosen && !eye) continue; // belongs to a 5th+ person who is not framed
+          // far from its own person = scraps of a neighbour who is not framed (hair/shoulders reach ~1.0 / ~1.4 face widths)
+          const dxn = Math.abs(cxp - nf.cx) / nf.w;
+          if (!eye && dxn > (cls0(votes) === CLS_HAIR ? 0.95 : 1.3)) continue;
+        }
+        let cls = -1, best = 0;
+        for (let c = 1; c < 6; c++) if (votes[c] > best) { best = votes[c]; cls = c; }
+        tmp.push({ col, row, L: sa > 0 ? sl / sa : 0, cls, eye, cxp, cyp, nf });
+      }
+    }
+    if (!tmp.length) throw new Error('Could not find a person in this photo.');
+
+    // Brightness -> tone like the original:
+    //  a) local contrast boost (so dark skin / flat light still shows features)
+    const grid = new Float32Array(COLS * ROWS), has = new Float32Array(COLS * ROWS);
+    for (const t of tmp) { grid[t.row * COLS + t.col] = t.L; has[t.row * COLS + t.col] = 1; }
+    const R = grp ? Math.round(6 * COLS / BASE_COLS) : 6; // blur radius in cells
+    const blur = (src) => { // separable box blur
+      const a = new Float32Array(COLS * ROWS), b = new Float32Array(COLS * ROWS);
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+        let sum = 0; for (let d = -R; d <= R; d++) { const cc = c + d; if (cc >= 0 && cc < COLS) sum += src[r * COLS + cc]; } a[r * COLS + c] = sum;
+      }
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+        let sum = 0; for (let d = -R; d <= R; d++) { const rr = r + d; if (rr >= 0 && rr < ROWS) sum += a[rr * COLS + c]; } b[r * COLS + c] = sum;
+      }
+      return b;
+    };
+    const bl = blur(grid), bhas = blur(has);
+    const isBody = (t) => !t.eye && t.cls !== CLS_HAIR && t.cls !== CLS_FACE; // clothes / arms / unknown
+    // Group: denoise body cells (3x3 average) so the torso is calm instead of speckled
+    const smooth3 = (t) => {
+      let sum = 0, n = 0;
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+        const r = t.row + dr, c = t.col + dc;
+        if (r < 0 || r >= ROWS || c < 0 || c >= COLS) continue;
+        const q = r * COLS + c; if (has[q]) { sum += grid[q]; n++; }
+      }
+      return n ? sum / n : t.L;
+    };
+    for (const t of tmp) {
+      const q = t.row * COLS + t.col;
+      const local = bl[q] / Math.max(1e-3, bhas[q]);
+      if (grp && isBody(t)) { t.L = 0.35 * t.L + 0.65 * smooth3(t); t.L2 = t.L + 0.2 * (t.L - local); }
+      else t.L2 = t.L + 0.6 * (t.L - local);
+    }
+    //  b) stretch 1st..99th percentile, then a tone curve that puts the typical
+    //     face brightness where the original has it (face median ~0.68, highlights
+    //     ~0.84, hair/shadows stay dark). This keeps faces readable on any skin tone.
+    const Ls = tmp.map((t) => t.L2).sort((a, b) => a - b);
+    const lo = Ls[Math.floor(Ls.length * 0.01)], hi = Ls[Math.floor(Ls.length * 0.99)];
+    const span = Math.max(1, hi - lo);
+    let faceTs = tmp.filter((t) => t.cls === CLS_FACE && !t.eye);
+    if (faceTs.length < 30) faceTs = tmp.filter((t) => {
+      const dx = (t.cxp - F.cx) / (F.w * 0.45), dy = (t.cyp - F.cy) / (F.h * 0.5);
+      return dx * dx + dy * dy < 1;
+    });
+    const fv = faceTs.map((t) => (t.L2 - lo) / span).sort((a, b) => a - b);
+    const fm = clamp(fv.length ? fv[fv.length >> 1] : 0.5, 0.08, 0.95);
+    const FACE_V = 0.68, TOP_V = 0.84;
+    const tone = (v0) => v0 <= fm
+      ? FACE_V * Math.pow(v0 / fm, 1.2)
+      : FACE_V + (TOP_V - FACE_V) * (v0 - fm) / Math.max(0.05, 1 - fm);
+
+    const cells = [];
+    const edgeFade = grp ? 0.14 * Math.min(FR.x1 - FR.x0, FR.y1 - FR.y0) : 0;
+    for (const t of tmp) {
+      const v0 = Math.max(0, (t.L2 - lo) / span);
+      let v = clamp(tone(v0), 0, 1);
+      if (grp && isBody(t)) {
+        // Group: keep clothes/body calmer than the faces (no bright '@' / '0' speckle)
+        v = Math.min(v * 0.75, 0.55);
+        // ... and fade softly where the body is cut by the frame (sides / bottom)
+        const d = Math.min(t.cxp - FR.x0, FR.x1 - t.cxp, FR.y1 - t.cyp);
+        v *= 0.3 + 0.7 * clamp(d / edgeFade, 0, 1);
+      }
+      if (v < 0.008 && !t.eye) continue; // pitch-black cells stay empty, like the original
+      const lum = Math.round(LUM_MIN + LUM_RANGE * v);
+      // Same lum -> glyph mapping found in the original data (1/16 steps, 2..17)
+      const idx = v < 0.004 ? 0 : v < 0.03 ? 1 : Math.min(17, Math.ceil(v * 16) + 1);
+
+      // Region (nf = the person this cell belongs to; the only person in single mode)
+      const nf = t.nf;
+      let reg;
+      if (t.eye) reg = t.eye.e.side === 'left' ? 3 : 4;
+      else if (t.cls === CLS_HAIR) reg = 1;
+      else if (t.cls === CLS_FACE) reg = 2;
+      else if (t.cls > 0) reg = 7;
+      else {
+        // basic mode: face oval, dark area around/above it = hair, rest = body
+        const dx = (t.cxp - nf.cx) / (nf.w * 0.5), dy = (t.cyp - nf.cy) / (nf.h * 0.55);
+        if (dx * dx + dy * dy < 1 && v > 0.25) reg = 2;
+        else if (v < 0.35 && t.cyp < nf.cy + nf.h * 0.45 && Math.abs(t.cxp - nf.cx) < nf.w * 1.3) reg = 1;
+        else reg = 7;
+      }
+
+      // Hair sway weight: anchored at the scalp, free at the outer ends
+      let hw = 0;
+      if (reg === 1) {
+        // (fitted to the original data: grows with sideways distance from the nose)
+        const dx = Math.abs(t.cxp - nf.cx) / (nf.w * 0.5);
+        hw = Math.round(clamp(0.13 + 0.58 * dx, 0.12, 1) * 100);
+        if (grp) hw = Math.round(hw * clamp(nf.w / TARGET_FACE_W, 0.45, 1)); // smaller heads sway less (units)
+      }
+      const zone = t.cyp < nf.top ? 0 : (t.cxp < nf.splitX ? 1 : 2);
+
+      let u = 0, vv = 0;
+      if (t.eye) {
+        u = Math.round(clamp(t.eye.du, -1, 1) * 100);
+        vv = Math.round(clamp(t.eye.dv / Math.sqrt(Math.max(0.15, 1 - t.eye.du * t.eye.du)), -1, 1) * 100);
+      }
+      cells.push([t.col, t.row, idx, lum, reg, hw, t.col % 13, zone, u, vv]);
+    }
+
+    const norm = (e) => ({ cx: e.cx / SRC_W, cy: e.cy / SRC_H, rx: e.rx / SRC_W, ry: e.ry / SRC_H });
+    const noEye = { cx: F.cx / SRC_W, cy: F.cy / SRC_H, rx: 0.0001, ry: 0.0001 };
+    // eyes of the main person (gaze reference); in group mode E holds every face's eyes
+    const mainE = grp
+      ? E.filter((e) => Math.hypot(e.cx - F.cx, e.cy - F.cy) < F.w).slice(0, 2)
+      : E;
+    const out = {
+      cols: COLS, rows: ROWS, srcW: SRC_W, srcH: SRC_H, ramp: RAMP,
+      faceCenter: grp ? [(FR.x0 + FR.x1) / 2 / SRC_W, (FR.y0 + FR.y1) / 2 / SRC_H] : [F.cx / SRC_W, F.cy / SRC_H],
+      eyes: mainE.length === 2 ? { left: norm(mainE[0]), right: norm(mainE[1]) } : { left: noEye, right: noEye },
+      cells,
+      meta: { face: F, mode: useAlpha ? 'png-alpha' : mode, faceFound: !!eyes, cells: cells.length, people: grp ? chosen.length : 1, detected: allFaces.length },
+    };
+    if (grp) out.group = { frame: [FR.x0, FR.y0, FR.x1, FR.y1], people: chosen.length };
+    return out;
+  }
+  window.photoToPortraitData = photoToPortraitData;
+
+  // ---------------------------------------------------------------------------
+  // UI wiring
+  // ---------------------------------------------------------------------------
+  const ui = document.getElementById('ui');
+  const statusEl = document.getElementById('status');
+  const fileInput = document.getElementById('file');
+  const saveBtn = document.getElementById('save');
+  const drop = document.getElementById('drop');
+  const MAX_GROUP_UI = 4;
+  const setStatus = (t) => { statusEl.textContent = t; };
+  let current = window.PORTRAIT_DATA;
+
+  async function handleFile(file) {
+    if (!file || !file.type.startsWith('image/')) { setStatus('Please choose an image file.'); return; }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const data = await photoToPortraitData(img, setStatus);
+      current = data;
+      window.__LAST_DATA__ = data;
+      window.LivingPortrait.start(data);
+      saveBtn.disabled = false;
+      const ppl = data.meta.people || 1;
+      setStatus(ppl > 1
+        ? 'Group photo ✓  ' + ppl + ' people framed' + (data.meta.detected > MAX_GROUP_UI ? ' (found ' + data.meta.detected + ', kept the ' + MAX_GROUP_UI + ' biggest)' : '') + '. Press H to hide controls.'
+        : data.meta.faceFound
+        ? 'Done ✓  Move the mouse over it. Press H to hide controls.'
+        : (data.meta.mode === 'basic'
+          ? 'Done (basic mode: AI models not loaded – check internet). Eyes won’t blink.'
+          : 'Done, but no face was found – eyes won’t blink. Try a clearer front photo.'));
+    } catch (e) {
+      console.error(e);
+      setStatus('Sorry: ' + (e.message || e));
+    } finally {
+      URL.revokeObjectURL(url);
+      fileInput.value = '';
+    }
+  }
+
+  fileInput.addEventListener('change', () => handleFile(fileInput.files[0]));
+  document.getElementById('orig').addEventListener('click', () => {
+    current = window.PORTRAIT_DATA; saveBtn.disabled = true;
+    window.LivingPortrait.start(current); setStatus('Original portrait');
+  });
+  document.getElementById('replay').addEventListener('click', () => window.LivingPortrait.start(current));
+  saveBtn.addEventListener('click', () => {
+    const { meta, ...data } = current;
+    const js = '// Auto-generated by the in-browser builder (index.html)\nwindow.PORTRAIT_DATA = ' + JSON.stringify(data) + ';\n';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([js], { type: 'text/javascript' }));
+    a.download = 'portrait-data.js'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  });
+
+  // H = hide/show the controls (for clean screen recording)
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'h' || e.key === 'H') ui.classList.toggle('hidden');
+  });
+
+  // Drag & drop a photo anywhere
+  window.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('on'); });
+  window.addEventListener('dragleave', (e) => { if (e.target === drop) drop.classList.remove('on'); });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault(); drop.classList.remove('on');
+    handleFile(e.dataTransfer.files[0]);
+  });
+
+  // Start downloading the models quietly in the background so the first upload is quicker
+  setTimeout(() => { loadMediaPipe(); }, 1500);
+})();
+</script>
+</body>
+</html>
